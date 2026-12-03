@@ -1,0 +1,23 @@
+{
+    "users": {
+        "758315489821982720": {
+            "coins": 250,
+            "last_daily": 1796291537.58167,
+            "xp": 0,
+            "level": 1
+        },
+        "1297017688249339946": {
+            "coins": 150,
+            "last_daily": 1796291664.1475394,
+            "xp": 0,
+            "level": 1
+        }
+    },
+    "guilds": {
+        "1577972057101303808": {
+            "level_channel": 1577987211150758048,
+            "welcome_channel": null,
+            "goodbye_channel": null
+        }
+    }
+}
