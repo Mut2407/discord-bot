@@ -8,6 +8,135 @@ from database import load_data, save_data, get_user_data, get_guild_data
 XP_COOLDOWN = 10  # 10 giây giữa mỗi lần nhận XP khi chat
 
 
+class LevelChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self, panel_view: "LevelConfigView"):
+        self.panel_view = panel_view
+        super().__init__(
+            placeholder="📺 Chọn kênh cố định gửi thông báo lên cấp...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        selected_channel = self.values[0]
+        data = load_data()
+        guild_data = get_guild_data(data, interaction.guild.id)
+
+        guild_data["level_channel"] = selected_channel.id
+        guild_data.setdefault("level_up_enabled", True)
+        save_data(data)
+
+        embed = self.panel_view.sync_state(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=self.panel_view)
+
+
+class LevelConfigView(discord.ui.View):
+    def __init__(self, cog: "Leveling", guild: discord.Guild, author_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.author_id = author_id
+        self.message: discord.Message = None
+        self.add_item(LevelChannelSelect(self))
+        self.sync_state(guild)
+
+    def sync_state(self, guild: discord.Guild) -> discord.Embed:
+        data = load_data()
+        guild_data = get_guild_data(data, guild.id)
+
+        is_enabled = guild_data.get("level_up_enabled", True)
+        if is_enabled:
+            self.toggle_btn.label = "🟢 Thông báo: BẬT"
+            self.toggle_btn.style = discord.ButtonStyle.success
+        else:
+            self.toggle_btn.label = "🔴 Thông báo: TẮT"
+            self.toggle_btn.style = discord.ButtonStyle.danger
+
+        channel_id = guild_data.get("level_channel")
+        channel = guild.get_channel(channel_id) if channel_id else None
+
+        if is_enabled:
+            location = channel.mention if channel else "**Kênh thành viên đang tương tác** (Mặc định)"
+            status_text = f"🟢 **Đang bật** — Gửi tại {location}"
+        else:
+            saved_location = channel.mention if channel else "Kênh thành viên đang tương tác"
+            status_text = (
+                f"🔴 **Đang tắt** (Vẫn tính XP & tăng Level ngầm)\n"
+                f"📌 Chế độ kênh đã lưu: {saved_location}"
+            )
+
+        embed = discord.Embed(
+            title="⚙️ Bảng cấu hình thông báo Level Up",
+            description="Chọn kênh cố định ở menu bên dưới hoặc dùng các nút để bật/tắt thông báo thăng cấp.",
+            color=discord.Color.gold(),
+        )
+        embed.add_field(name="📡 Trạng thái & Kênh thông báo", value=status_text, inline=False)
+        embed.set_footer(text="Bảng điều khiển tự khóa sau 3 phút không thao tác.")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id and not interaction.user.guild_permissions.manage_guild:
+            await interaction.response.send_message(
+                "❌ Chỉ người mở bảng cài đặt hoặc quản trị viên mới có thể thao tác.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="🟢 Thông báo: BẬT", style=discord.ButtonStyle.success, row=1)
+    async def toggle_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = load_data()
+        guild_data = get_guild_data(data, interaction.guild.id)
+        current = guild_data.get("level_up_enabled", True)
+        guild_data["level_up_enabled"] = not current
+        save_data(data)
+
+        embed = self.sync_state(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="📍 Kênh đang chat", style=discord.ButtonStyle.primary, row=1)
+    async def fallback_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = load_data()
+        guild_data = get_guild_data(data, interaction.guild.id)
+        guild_data["level_channel"] = None
+        save_data(data)
+
+        embed = self.sync_state(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="📨 Gửi thử", style=discord.ButtonStyle.secondary, row=1)
+    async def test_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = load_data()
+        guild_data = get_guild_data(data, interaction.guild.id)
+        user_data = get_user_data(data, interaction.user.id)
+
+        channel_id = guild_data.get("level_channel")
+        target_channel = interaction.guild.get_channel(channel_id) if channel_id else interaction.channel
+        current_lvl = user_data["level"]
+
+        await self.cog.send_level_up_embed(
+            interaction.guild,
+            interaction.user,
+            current_lvl,
+            current_lvl + 1,
+            target_channel,
+        )
+        await interaction.response.send_message(
+            f"✅ Đã gửi bản xem trước thông báo lên cấp sang {target_channel.mention}!",
+            ephemeral=True,
+        )
+
+
 class Leveling(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -19,6 +148,37 @@ class Leveling(commands.Cog):
 
     def cog_unload(self):
         self.voice_xp_loop.cancel()
+
+    async def send_level_up_embed(self, guild, member, old_level: int, new_level: int, target_channel):
+        if not target_channel:
+            return
+
+        next_xp = new_level * 100
+        embed = discord.Embed(
+            title="🎉 CHÚC MỪNG THĂNG CẤP!",
+            description=f"Xin chúc mừng {member.mention} đã đạt cột mốc cấp độ mới!",
+            color=discord.Color.gold()
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(
+            name="📈 Cấp độ",
+            value=f"`Level {old_level}` ➔ **`Level {new_level}`**",
+            inline=True
+        )
+        embed.add_field(
+            name="✨ Mục tiêu kế tiếp",
+            value=f"**{next_xp:,} XP**",
+            inline=True
+        )
+        embed.set_footer(
+            text=f"{guild.name} • Trò chuyện hoặc treo voice để nhận thêm XP!",
+            icon_url=guild.icon.url if guild.icon else None
+        )
+
+        try:
+            await target_channel.send(content=member.mention, embed=embed)
+        except discord.Forbidden:
+            pass
 
     async def add_xp(self, guild, member, xp_gain, fallback_channel=None):
         data = load_data()
@@ -36,9 +196,10 @@ class Leveling(commands.Cog):
         new_level = user_data["level"]
         guild_data = get_guild_data(data, guild.id)
         level_channel_id = guild_data.get("level_channel")
+        level_up_enabled = guild_data.get("level_up_enabled", True)
         save_data(data)
 
-        if leveled_up:
+        if leveled_up and level_up_enabled:
             target_channel = (
                 guild.get_channel(level_channel_id)
                 if level_channel_id else None
@@ -46,34 +207,7 @@ class Leveling(commands.Cog):
             if target_channel is None:
                 target_channel = fallback_channel
 
-            next_xp = new_level * 100
-
-            embed = discord.Embed(
-                title="🎉 CHÚC MỪNG THĂNG CẤP!",
-                description=f"Xin chúc mừng {member.mention} đã đạt cột mốc cấp độ mới!",
-                color=discord.Color.gold()
-            )
-            embed.set_thumbnail(url=member.display_avatar.url)
-            embed.add_field(
-                name="📈 Cấp độ",
-                value=f"`Level {old_level}` ➔ **`Level {new_level}`**",
-                inline=True
-            )
-            embed.add_field(
-                name="✨ Mục tiêu kế tiếp",
-                value=f"**{next_xp:,} XP**",
-                inline=True
-            )
-            embed.set_footer(
-                text=f"{guild.name} • Trò chuyện hoặc treo voice để nhận thêm XP!",
-                icon_url=guild.icon.url if guild.icon else None
-            )
-
-            if target_channel:
-                try:
-                    await target_channel.send(content=member.mention, embed=embed)
-                except discord.Forbidden:
-                    pass
+            await self.send_level_up_embed(guild, member, old_level, new_level, target_channel)
 
     @tasks.loop(minutes=1)
     async def voice_xp_loop(self):
@@ -111,20 +245,40 @@ class Leveling(commands.Cog):
 
     @commands.command(name='setlevel')
     @commands.has_permissions(manage_guild=True)
-    async def setlevel(self, ctx, target: Union[discord.TextChannel, str]):
+    async def setlevel(self, ctx, target: Union[discord.TextChannel, str] = None):
+        if target is None:
+            view = LevelConfigView(self, ctx.guild, ctx.author.id)
+            embed = view.sync_state(ctx.guild)
+            view.message = await ctx.send(embed=embed, view=view)
+            return
+
         data = load_data()
         guild_data = get_guild_data(data, ctx.guild.id)
 
         if isinstance(target, discord.TextChannel):
             guild_data["level_channel"] = target.id
+            guild_data["level_up_enabled"] = True
             save_data(data)
             embed = discord.Embed(
                 title="✅ Đã cài đặt kênh thông báo Level",
-                description=f"Tất cả thông báo lên cấp sẽ được gửi tại {target.mention}.",
+                description=f"Thông báo lên cấp đã được bật và sẽ gửi tại {target.mention}.",
                 color=discord.Color.green()
             )
             await ctx.send(embed=embed)
-        elif isinstance(target, str) and target.lower() in ["off", "reset", "none", "tat"]:
+        elif isinstance(target, str) and target.lower() in ["on", "bat"]:
+            guild_data["level_up_enabled"] = True
+            save_data(data)
+            await ctx.send("🟢 Đã **bật** thông báo lên cấp!")
+        elif isinstance(target, str) and target.lower() in ["off", "tat"]:
+            guild_data["level_up_enabled"] = False
+            save_data(data)
+            embed = discord.Embed(
+                title="🔴 Đã tắt thông báo Level Up",
+                description="Bot sẽ không gửi tin nhắn chúc mừng khi lên cấp (vẫn cộng XP và tăng Level bình thường).",
+                color=discord.Color.red()
+            )
+            await ctx.send(embed=embed)
+        elif isinstance(target, str) and target.lower() in ["reset", "none", "default"]:
             guild_data["level_channel"] = None
             save_data(data)
             embed = discord.Embed(
@@ -133,15 +287,24 @@ class Leveling(commands.Cog):
                 color=discord.Color.blue()
             )
             await ctx.send(embed=embed)
+        elif isinstance(target, str) and target.lower() == "test":
+            user_data = get_user_data(data, ctx.author.id)
+            channel_id = guild_data.get("level_channel")
+            target_channel = ctx.guild.get_channel(channel_id) if channel_id else ctx.channel
+            await self.send_level_up_embed(
+                ctx.guild,
+                ctx.author,
+                user_data["level"],
+                user_data["level"] + 1,
+                target_channel,
+            )
         else:
-            await ctx.send("⚠️ Cú pháp chưa đúng! Hãy nhập `!setlevel #kênh` hoặc `!setlevel off`.")
+            await ctx.send("⚠️ Cú pháp chưa đúng! Hãy gõ `!setlevel` để mở bảng cấu hình.")
 
     @setlevel.error
     async def setlevel_error(self, ctx, error):
         if isinstance(error, commands.MissingPermissions):
             await ctx.send("❌ Bạn cần quyền **Quản lý Server (Manage Server)** để dùng lệnh này.")
-        elif isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send("⚠️ Vui lòng tag kênh muốn cài đặt! Ví dụ: `!setlevel #level-up`")
 
     @commands.command(name='rank')
     async def rank(self, ctx, member: discord.Member = None):
